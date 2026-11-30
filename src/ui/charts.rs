@@ -46,19 +46,37 @@ pub(super) fn draw(f: &mut Frame, app: &App, area: Rect, hit: &mut Hit) {
 
     // Selector: every GPU, then the host.
     let [sel, area] = Layout::vertical([Constraint::Length(1), Constraint::Fill(1)]).areas(area);
+    let mut full: Vec<String> =
+        app.info.gpus.iter().enumerate().map(|(j, g)| format!(" {} {} ", j, fmt::truncate(g.short_name(), 18))).collect();
+    let mut short: Vec<String> = (0..n).map(|j| format!(" {j} ")).collect();
+    full.push(" host ".into());
+    short.push(" host ".into());
+    let active = if host { n } else { i };
+    let width = |v: &[String]| v.iter().map(|l| l.chars().count() as u16).collect::<Vec<_>>();
+    let shown = selector_layout(&width(&full), &width(&short), active, sel.width.saturating_sub(1));
+    let right = sel.x + sel.width;
     let mut x = sel.x + 1;
-    let entries = app.info.gpus.iter().enumerate().map(|(j, g)| (j, format!(" {} {} ", j, fmt::truncate(g.short_name(), 18))));
-    for (j, label) in entries.chain(std::iter::once((n, " host ".to_string()))) {
-        let w = label.chars().count() as u16;
-        if x + w > sel.x + sel.width {
-            break;
+    let mut put = |x: &mut u16, label: &str, j: usize, st: Style| {
+        let w = (label.chars().count() as u16).min(right.saturating_sub(*x));
+        if w > 0 {
+            let r = Rect { x: *x, y: sel.y, width: w, height: 1 };
+            f.render_widget(Paragraph::new(label.to_string()).style(st), r);
+            hit.gpus.push((r, j));
         }
-        let r = Rect { x, y: sel.y, width: w, height: 1 };
-        let active = if j == n { host } else { !host && j == i };
-        let st = if active { Style::new().fg(Color::Black).bg(t.accent).bold() } else { Style::new().fg(t.dim) };
-        f.render_widget(Paragraph::new(label).style(st), r);
-        hit.gpus.push((r, j));
-        x += w + 1;
+        *x += w + 1;
+    };
+    // `‹` / `›` stand for the entries that don't fit; clicking one steps to
+    // the nearest hidden entry on that side.
+    let more = Style::new().fg(t.accent).bold();
+    if shown.first > 0 {
+        put(&mut x, "‹", shown.first - 1, more);
+    }
+    for j in shown.first..=shown.last {
+        let st = if j == active { Style::new().fg(Color::Black).bg(t.accent).bold() } else { Style::new().fg(t.dim) };
+        put(&mut x, if j == active || shown.all_full { &full[j] } else { &short[j] }, j, st);
+    }
+    if shown.last < n {
+        put(&mut x, "›", shown.last + 1, more);
     }
 
     if host {
@@ -250,5 +268,89 @@ fn grid(f: &mut Frame, app: &App, area: Rect, charts: &[Chart], slot_base: u32) 
                 }
             }
         }
+    }
+}
+
+/// The run of selector entries to draw, `first..=last`.
+#[derive(Debug, PartialEq)]
+struct Shown {
+    first: usize,
+    last: usize,
+    /// Every label in full; otherwise only the active one, the rest as numbers.
+    all_full: bool,
+}
+
+/// Fit the selector into `width` columns (entries one column apart): every
+/// label in full if they fit; else the active one in full and the rest as
+/// bare numbers; else a window around the active one, with two columns for
+/// each `‹` / `›` marking hidden entries. The active entry is always shown.
+fn selector_layout(full: &[u16], short: &[u16], active: usize, width: u16) -> Shown {
+    let n = full.len();
+    if full.iter().sum::<u16>() + n.saturating_sub(1) as u16 <= width {
+        return Shown { first: 0, last: n.saturating_sub(1), all_full: true };
+    }
+    let w = |j: usize| if j == active { full[j] } else { short[j] };
+    let need = |first: usize, last: usize| {
+        (first..=last).map(w).sum::<u16>() + (last - first) as u16 + if first > 0 { 2 } else { 0 } + if last + 1 < n { 2 } else { 0 }
+    };
+    let (mut first, mut last) = (active, active);
+    loop {
+        let right = last + 1 < n && need(first, last + 1) <= width;
+        if right {
+            last += 1;
+        }
+        let left = first > 0 && need(first - 1, last) <= width;
+        if left {
+            first -= 1;
+        }
+        if !right && !left {
+            return Shown { first, last, all_full: false };
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // 8 GPUs (" 3 H100 80GB HBM3 " = 18 wide, " 3 " = 3) and " host " (6).
+    fn eight() -> (Vec<u16>, Vec<u16>) {
+        let mut full = vec![18; 8];
+        let mut short = vec![3; 8];
+        full.push(6);
+        short.push(6);
+        (full, short)
+    }
+
+    #[test]
+    fn everything_fits_in_full() {
+        let (full, short) = eight();
+        assert_eq!(selector_layout(&full, &short, 5, 200), Shown { first: 0, last: 8, all_full: true });
+    }
+
+    #[test]
+    fn narrow_keeps_every_entry_and_names_only_the_active_one() {
+        let (full, short) = eight();
+        // 7 x 3 + 18 + 6 + 8 gaps = 53
+        assert_eq!(selector_layout(&full, &short, 6, 53), Shown { first: 0, last: 8, all_full: false });
+    }
+
+    #[test]
+    fn very_narrow_scrolls_to_keep_the_active_one_visible() {
+        let (full, short) = eight();
+        for active in 0..9 {
+            let s = selector_layout(&full, &short, active, 30);
+            assert!(s.first <= active && active <= s.last, "active {active} not in {s:?}");
+            assert!(!s.all_full);
+            assert!(s.first > 0 || s.last < 8, "should not fit entirely: {s:?}");
+        }
+        // The window ends at the host when the host is active.
+        assert_eq!(selector_layout(&full, &short, 8, 30).last, 8);
+    }
+
+    #[test]
+    fn active_alone_wider_than_the_strip_is_still_chosen() {
+        let (full, short) = eight();
+        assert_eq!(selector_layout(&full, &short, 4, 5), Shown { first: 4, last: 4, all_full: false });
     }
 }
